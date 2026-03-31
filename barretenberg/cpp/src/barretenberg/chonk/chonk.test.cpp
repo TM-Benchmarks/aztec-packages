@@ -599,6 +599,8 @@ TEST_F(ChonkTests, ProofCompressionRoundtrip)
  */
 TEST_F(ChonkTests, GoblinFlushSingleFlush)
 {
+    // NOTE: THIS TEST ONLY TESTS THAT TABLES ARE PROPAGATED CORRECTLY, SHOULD WE KEEP IT?
+
     const size_t NUM_APP_CIRCUITS = 3; // A0, A1, A_G (flush app replaces the 3rd app)
     // The 3rd app (index 2) is a goblin flush app
     CircuitProducer circuit_producer(NUM_APP_CIRCUITS, /*large_first_app=*/true, /*flush_app_indices=*/{ 2 });
