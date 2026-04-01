@@ -8,7 +8,10 @@
 #   FUZZ_CRASH_DIR  /crashes
 #   FUZZ_OUTPUT_DIR /output
 #   FUZZ_TIMEOUT    wall-clock seconds (0 = unlimited)
-#   FUZZ_JOBS       parallelism hint
+#   FUZZ_JOBS       parallelism hint (total libfuzzer processes)
+#   FUZZ_WORKERS    concurrent workers (defaults to FUZZ_JOBS)
+#   FUZZ_VERBOSITY  libfuzzer verbosity level (default 0 = quiet)
+#   FUZZ_CRASH_FILE specific crash file to reproduce (reproduce mode only)
 
 set -uo pipefail
 IFS=$'\n\t'
@@ -21,6 +24,9 @@ umask 000
 : "${FUZZ_OUTPUT_DIR:=/output}"
 : "${FUZZ_TIMEOUT:=0}"
 : "${FUZZ_JOBS:=4}"
+: "${FUZZ_WORKERS:=$FUZZ_JOBS}"
+: "${FUZZ_VERBOSITY:=0}"
+: "${FUZZ_CRASH_FILE:=}"
 : "${FUZZ_RSS_LIMIT:=2048}"
 
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
@@ -82,7 +88,8 @@ do_fuzz() {
 	trap 'rm -rf "$TMPOUT" 2>/dev/null' EXIT
 
 	ARGS=("-artifact_prefix=$TMPOUT/")
-	ARGS+=("-jobs=$FUZZ_JOBS" "-workers=$FUZZ_JOBS")
+	ARGS+=("-jobs=$FUZZ_JOBS" "-workers=$FUZZ_WORKERS")
+	ARGS+=("-verbosity=$FUZZ_VERBOSITY")
 	ARGS+=("-rss_limit_mb=$FUZZ_RSS_LIMIT")
 	ARGS+=("-entropic=1" "-shrink=1" "-use_value_profile=1" "-print_final_stats=1")
 	[ "$FUZZ_TIMEOUT" -gt 0 ] 2>/dev/null && ARGS+=("-max_total_time=$FUZZ_TIMEOUT")
@@ -133,7 +140,7 @@ do_fuzz() {
 	local mincorp="$TMPOUT/corpus"
 	mkdir -p "$mincorp"
 	"$BINARY" -merge=1 -jobs="$FUZZ_JOBS" -rss_limit_mb="$FUZZ_RSS_LIMIT" \
-		-workers="$FUZZ_JOBS" "$mincorp" "$FUZZ_CORPUS_DIR" 2>/dev/null || true
+		-workers="$FUZZ_WORKERS" "$mincorp" "$FUZZ_CORPUS_DIR" 2>/dev/null || true
 	rm -rf "${FUZZ_CORPUS_DIR:?}/"*
 	mv "$mincorp/"* "$FUZZ_CORPUS_DIR/" 2>/dev/null || true
 	local after=$(find "$FUZZ_CORPUS_DIR" -type f 2>/dev/null | wc -l)
@@ -197,7 +204,7 @@ do_minimize() {
 
 	local mergedir=$(mktemp -d)
 	"$BINARY" -merge=1 -jobs="$FUZZ_JOBS" -rss_limit_mb="$FUZZ_RSS_LIMIT" \
-		-workers="$FUZZ_JOBS" "$mergedir" "$FUZZ_CORPUS_DIR"
+		-workers="$FUZZ_WORKERS" "$mergedir" "$FUZZ_CORPUS_DIR"
 
 	rm -rf "${FUZZ_CORPUS_DIR:?}/"*
 	mv "$mergedir/"* "$FUZZ_CORPUS_DIR/" 2>/dev/null || true
@@ -212,21 +219,46 @@ do_minimize() {
 # Mode: reproduce
 # ---------------------------------------------------------------------------
 do_reproduce() {
-	local crash_file=$(find "$FUZZ_CRASH_DIR" -type f | head -1)
-	if [ -z "$crash_file" ]; then
-		log "ERROR: No crash file in $FUZZ_CRASH_DIR"
+	# FUZZ_CRASH_FILE targets a specific file; unset = iterate all crashes.
+	local files=()
+	if [ -n "${FUZZ_CRASH_FILE:-}" ]; then
+		if [ ! -f "$FUZZ_CRASH_FILE" ]; then
+			log "ERROR: Crash file not found: $FUZZ_CRASH_FILE"
+			exit 2
+		fi
+		files=("$FUZZ_CRASH_FILE")
+	else
+		while IFS= read -r f; do files+=("$f"); done < <(find "$FUZZ_CRASH_DIR" -type f)
+	fi
+
+	if [ ${#files[@]} -eq 0 ]; then
+		log "ERROR: No crash files in $FUZZ_CRASH_DIR"
 		exit 2
 	fi
 
-	log "Reproducing $crash_file..."
-	set +e
-	"$BINARY" "$crash_file"
-	local s=$?
-	set -e
+	local failures=0
+	for crash_file in "${files[@]}"; do
+		local cname=$(basename "$crash_file")
+		log "Reproducing $crash_file..."
+		set +e
+		"$BINARY" "$crash_file"
+		local s=$?
+		set -e
 
-	"$ASAN_BINARY" "$crash_file" &>"$FUZZ_OUTPUT_DIR/reproduce_result.txt" || true
-	cat "$FUZZ_OUTPUT_DIR/reproduce_result.txt"
-	exit "$s"
+		"$ASAN_BINARY" "$crash_file" &>"$FUZZ_OUTPUT_DIR/${cname}_result.txt" || true
+
+		if [ "$s" -ne 0 ]; then
+			log "REPRODUCED (exit $s): $crash_file"
+			cat "$FUZZ_OUTPUT_DIR/${cname}_result.txt"
+			failures=$((failures + 1))
+		else
+			log "Did not reproduce: $crash_file"
+		fi
+	done
+
+	log "Reproduce complete: ${#files[@]} file(s), $failures reproduced"
+	[ "$failures" -gt 0 ] && exit 1
+	exit 0
 }
 
 # ---------------------------------------------------------------------------
