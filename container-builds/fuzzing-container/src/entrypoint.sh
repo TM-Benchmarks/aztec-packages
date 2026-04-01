@@ -2,7 +2,7 @@
 # ContFuzzer v2 entrypoint for Barretenberg fuzzing container.
 #
 # Platform sets:
-#   FUZZ_MODE       fuzz | coverage | minimize | reproduce
+#   FUZZ_MODE       fuzz | coverage | minimize | reproduce | regress
 #   FUZZ_TARGET     target name (maps to /targets/<name>)
 #   FUZZ_CORPUS_DIR /corpus
 #   FUZZ_CRASH_DIR  /crashes
@@ -27,6 +27,7 @@ umask 000
 : "${FUZZ_WORKERS:=$FUZZ_JOBS}"
 : "${FUZZ_VERBOSITY:=0}"
 : "${FUZZ_CRASH_FILE:=}"
+: "${FUZZ_REPRODUCE_DIR:=}"
 : "${FUZZ_RSS_LIMIT:=2048}"
 
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
@@ -134,20 +135,35 @@ do_fuzz() {
 		fi
 	fi
 
-	# Corpus minimization
+	# Corpus minimization (backup original in case merge fails)
 	local before=$(find "$FUZZ_CORPUS_DIR" -type f 2>/dev/null | wc -l)
 	log "Minimizing corpus ($before entries)..."
 	local mincorp="$TMPOUT/corpus"
+	local backup="$TMPOUT/corpus-backup"
 	mkdir -p "$mincorp"
-	"$BINARY" -merge=1 -jobs="$FUZZ_JOBS" -rss_limit_mb="$FUZZ_RSS_LIMIT" \
-		-workers="$FUZZ_WORKERS" "$mincorp" "$FUZZ_CORPUS_DIR" 2>/dev/null || true
-	rm -rf "${FUZZ_CORPUS_DIR:?}/"*
-	mv "$mincorp/"* "$FUZZ_CORPUS_DIR/" 2>/dev/null || true
+	cp -r "$FUZZ_CORPUS_DIR" "$backup"
+	if "$BINARY" -merge=1 -jobs="$FUZZ_JOBS" -rss_limit_mb="$FUZZ_RSS_LIMIT" \
+		-workers="$FUZZ_WORKERS" "$mincorp" "$FUZZ_CORPUS_DIR" 2>/dev/null \
+		&& [ "$(find "$mincorp" -type f 2>/dev/null | wc -l)" -gt 0 ]; then
+		rm -rf "${FUZZ_CORPUS_DIR:?}/"*
+		mv "$mincorp/"* "$FUZZ_CORPUS_DIR/" 2>/dev/null || true
+	else
+		log "Corpus merge failed or produced empty output, restoring backup"
+		rm -rf "${FUZZ_CORPUS_DIR:?}/"*
+		mv "$backup/"* "$FUZZ_CORPUS_DIR/" 2>/dev/null || true
+	fi
 	local after=$(find "$FUZZ_CORPUS_DIR" -type f 2>/dev/null | wc -l)
 	log "Corpus minimized: $before -> $after"
 
 	cp "$TMPOUT/"*.log "$FUZZ_OUTPUT_DIR/" 2>/dev/null || true
-	exit "$exit_code"
+	cp fuzz-*.log "$FUZZ_OUTPUT_DIR/" 2>/dev/null || true
+
+	# Translate libfuzzer exit codes to platform convention
+	case $exit_code in
+		0)  exit 0 ;;
+		77) exit 137 ;;
+		*)  exit $exit_code ;;
+	esac
 }
 
 # ---------------------------------------------------------------------------
@@ -203,12 +219,20 @@ do_minimize() {
 	log "Minimizing corpus ($before entries)..."
 
 	local mergedir=$(mktemp -d)
-	"$BINARY" -merge=1 -jobs="$FUZZ_JOBS" -rss_limit_mb="$FUZZ_RSS_LIMIT" \
-		-workers="$FUZZ_WORKERS" "$mergedir" "$FUZZ_CORPUS_DIR"
+	local backup=$(mktemp -d)
+	cp -r "$FUZZ_CORPUS_DIR/." "$backup/"
 
-	rm -rf "${FUZZ_CORPUS_DIR:?}/"*
-	mv "$mergedir/"* "$FUZZ_CORPUS_DIR/" 2>/dev/null || true
-	rm -rf "$mergedir"
+	if "$BINARY" -merge=1 -jobs="$FUZZ_JOBS" -rss_limit_mb="$FUZZ_RSS_LIMIT" \
+		-workers="$FUZZ_WORKERS" "$mergedir" "$FUZZ_CORPUS_DIR" \
+		&& [ "$(find "$mergedir" -type f 2>/dev/null | wc -l)" -gt 0 ]; then
+		rm -rf "${FUZZ_CORPUS_DIR:?}/"*
+		mv "$mergedir/"* "$FUZZ_CORPUS_DIR/" 2>/dev/null || true
+	else
+		log "Corpus merge failed or produced empty output, restoring backup"
+		rm -rf "${FUZZ_CORPUS_DIR:?}/"*
+		mv "$backup/"* "$FUZZ_CORPUS_DIR/" 2>/dev/null || true
+	fi
+	rm -rf "$mergedir" "$backup"
 
 	local after=$(find "$FUZZ_CORPUS_DIR" -type f | wc -l)
 	log "Corpus minimized: $before -> $after"
@@ -219,44 +243,89 @@ do_minimize() {
 # Mode: reproduce
 # ---------------------------------------------------------------------------
 do_reproduce() {
-	# FUZZ_CRASH_FILE targets a specific file; unset = iterate all crashes.
-	local files=()
+	local last_exit=0
+
 	if [ -n "${FUZZ_CRASH_FILE:-}" ]; then
+		# Single-file reproduce (platform sets FUZZ_CRASH_FILE)
 		if [ ! -f "$FUZZ_CRASH_FILE" ]; then
 			log "ERROR: Crash file not found: $FUZZ_CRASH_FILE"
 			exit 2
 		fi
-		files=("$FUZZ_CRASH_FILE")
+		local cname=$(basename "$FUZZ_CRASH_FILE")
+		log "Reproducing $FUZZ_CRASH_FILE..."
+		set +e
+		"$BINARY" "$FUZZ_CRASH_FILE"
+		last_exit=$?
+		set -e
+		if [ "$last_exit" -ne 0 ]; then
+			cp "$FUZZ_CRASH_FILE" "$FUZZ_CRASH_DIR/$cname"
+			"$ASAN_BINARY" "$FUZZ_CRASH_FILE" &>"$FUZZ_OUTPUT_DIR/${cname}_result.txt" || true
+			log "REPRODUCED (exit $last_exit): $FUZZ_CRASH_FILE"
+		else
+			log "Did not reproduce: $FUZZ_CRASH_FILE"
+		fi
 	else
-		while IFS= read -r f; do files+=("$f"); done < <(find "$FUZZ_CRASH_DIR" -type f)
+		# Batch: iterate inputs from FUZZ_REPRODUCE_DIR (or fall back to FUZZ_CRASH_DIR)
+		local src_dir="${FUZZ_REPRODUCE_DIR:-$FUZZ_CRASH_DIR}"
+		if ! compgen -G "$src_dir/*" &>/dev/null; then
+			log "ERROR: No crash files in $src_dir"
+			exit 2
+		fi
+		for input_file in "$src_dir"/*; do
+			[ -f "$input_file" ] || continue
+			local cname=$(basename "$input_file")
+			log "Reproducing $input_file..."
+			set +e
+			"$BINARY" "$input_file"
+			local s=$?
+			set -e
+			if [ "$s" -ne 0 ]; then
+				cp "$input_file" "$FUZZ_CRASH_DIR/$cname"
+				"$ASAN_BINARY" "$input_file" &>"$FUZZ_OUTPUT_DIR/${cname}_result.txt" || true
+				log "REPRODUCED (exit $s): $input_file"
+				last_exit=$s
+			else
+				log "Did not reproduce: $input_file"
+			fi
+		done
 	fi
 
-	if [ ${#files[@]} -eq 0 ]; then
-		log "ERROR: No crash files in $FUZZ_CRASH_DIR"
-		exit 2
+	# Translate libfuzzer exit codes to platform convention
+	case $last_exit in
+		0)  exit 0 ;;
+		77) exit 137 ;;
+		*)  exit $last_exit ;;
+	esac
+}
+
+# ---------------------------------------------------------------------------
+# Mode: regress
+# ---------------------------------------------------------------------------
+do_regress() {
+	if ! compgen -G "$FUZZ_CORPUS_DIR/*" &>/dev/null; then
+		log "Corpus is empty, nothing to regress."
+		exit 0
 	fi
 
 	local failures=0
-	for crash_file in "${files[@]}"; do
-		local cname=$(basename "$crash_file")
-		log "Reproducing $crash_file..."
+	local total=0
+
+	log "Regressing $FUZZ_CORPUS_DIR..."
+	for x in "$FUZZ_CORPUS_DIR"/*; do
+		total=$((total + 1))
 		set +e
-		"$BINARY" "$crash_file"
+		"$BINARY" "$x" &>/dev/null
 		local s=$?
 		set -e
-
-		"$ASAN_BINARY" "$crash_file" &>"$FUZZ_OUTPUT_DIR/${cname}_result.txt" || true
-
 		if [ "$s" -ne 0 ]; then
-			log "REPRODUCED (exit $s): $crash_file"
-			cat "$FUZZ_OUTPUT_DIR/${cname}_result.txt"
+			"$ASAN_BINARY" "$x" &>"$FUZZ_OUTPUT_DIR/$(basename "$x")_result.txt" || true
+			cp "$x" "$FUZZ_CRASH_DIR/" 2>/dev/null || true
+			log "FAIL: $x (exit $s)"
 			failures=$((failures + 1))
-		else
-			log "Did not reproduce: $crash_file"
 		fi
 	done
 
-	log "Reproduce complete: ${#files[@]} file(s), $failures reproduced"
+	log "Regression complete: $total file(s) tested, $failures failure(s)"
 	[ "$failures" -gt 0 ] && exit 1
 	exit 0
 }
@@ -269,5 +338,6 @@ case "$FUZZ_MODE" in
 	coverage)  do_coverage ;;
 	minimize)  do_minimize ;;
 	reproduce) do_reproduce ;;
+	regress)   do_regress ;;
 	*)         log "ERROR: Unknown FUZZ_MODE=$FUZZ_MODE"; exit 2 ;;
 esac

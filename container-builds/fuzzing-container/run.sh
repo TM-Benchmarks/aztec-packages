@@ -50,7 +50,7 @@ image_name=barretenberg-fuzzer
 docker build src/ -t "$image_name":latest
 
 if [[ "$list_targets" -eq 1 ]]; then
-	docker run --rm "$image_name" ls /targets/
+	docker run --rm --entrypoint ls "$image_name" /targets/
 	exit 0
 fi
 

@@ -48,7 +48,7 @@ def main():
     for preset, suffix, label in schedulable:
         fuzzers = preset_fuzzers.get(preset, {})
         for name, source_path in sorted(fuzzers.items()):
-            modes = ["fuzz", "minimize", "reproduce"]
+            modes = ["fuzz", "minimize", "reproduce", "regress"]
             if name in cov_names:
                 modes.append("coverage")
 
