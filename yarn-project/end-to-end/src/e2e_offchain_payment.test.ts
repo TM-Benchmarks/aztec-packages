@@ -76,11 +76,9 @@ describe('e2e_offchain_payment', () => {
     );
 
     await cheatCodes.eth.reorg(1);
-    await aztecNodeAdmin.rollbackTo(Number(block) - 1);
-    // rollbackTo unconditionally resumes sync in its finally block, which causes the archiver
-    // to immediately re-download the same checkpoint (since the L1 reorg is shallow). Re-pause
-    // so callers can inspect the rolled-back state before re-sync occurs.
-    await aztecNodeAdmin.pauseSync();
+    // Pass resumeSync=false so the archiver doesn't immediately re-download the same checkpoint
+    // (which would re-sync the PXE before callers can inspect the rolled-back state).
+    await aztecNodeAdmin.rollbackTo(Number(block) - 1, /* force */ false, /* resumeSync */ false);
     expect(await aztecNode.getBlockNumber()).toBe(Number(block) - 1);
   }
 
