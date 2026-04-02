@@ -65,27 +65,8 @@ RUN cmake --build build-fuzzing-cov
 RUN cmake -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18 --preset fuzzing-avm
 RUN cmake --build build-fuzzing-avm && mv build-fuzzing-avm/bin bin-fuzzing-avm && rm -rf build-fuzzing-avm
 
-# Generate v2 manifest from per-preset manifests
-RUN python3 scripts/merge_fuzzer_manifests_v2.py \
-    bin-fuzzing/fuzzer_manifest.json \
-    bin-fuzzing-noasm/fuzzer_manifest.json \
-    bin-fuzzing-avm/fuzzer_manifest.json \
-    build-fuzzing-cov/bin/fuzzer_manifest.json \
-    --output /tmp/fuzzer_manifest.json
-
-# Flatten all variant binaries into /targets/<name>[_variant]
-RUN mkdir -p /targets && \
-    for f in bin-fuzzing/*; do \
-        name=$(basename "$f"); \
-        [ -x "bin-fuzzing/$name" ]           && cp "bin-fuzzing/$name"           "/targets/${name}"; \
-        [ -x "bin-fuzzing-noasm/$name" ]     && cp "bin-fuzzing-noasm/$name"     "/targets/${name}_noasm"  2>/dev/null || true; \
-        [ -x "bin-fuzzing-asan/$name" ]      && cp "bin-fuzzing-asan/$name"      "/targets/${name}_asan"   2>/dev/null || true; \
-        [ -x "build-fuzzing-cov/bin/$name" ] && cp "build-fuzzing-cov/bin/$name" "/targets/${name}_cov"    2>/dev/null || true; \
-    done && \
-    for f in bin-fuzzing-avm/*; do \
-        name=$(basename "$f"); \
-        [ -x "bin-fuzzing-avm/$name" ] && cp "bin-fuzzing-avm/$name" "/targets/${name}_avm" 2>/dev/null || true; \
-    done
+# Flatten variant binaries into /targets/<name>[_suffix] and generate v2 manifest
+RUN python3 scripts/flatten_and_manifest.py /targets /tmp/fuzzer_manifest.json
 
 # Runtime stage
 FROM ubuntu:noble AS runtime
