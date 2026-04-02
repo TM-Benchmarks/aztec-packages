@@ -12,6 +12,11 @@
 #   FUZZ_WORKERS    concurrent workers (defaults to FUZZ_JOBS)
 #   FUZZ_VERBOSITY  libfuzzer verbosity level (default 0 = quiet)
 #   FUZZ_CRASH_FILE specific crash file to reproduce (reproduce mode only)
+#
+# Merge phase (fuzz + minimize): parallel merge is flaky; defaults are single-threaded.
+#   FUZZ_MERGE_JOBS       default 1
+#   FUZZ_MERGE_WORKERS    default 1
+#   FUZZ_MERGE_RSS_LIMIT  default FUZZ_RSS_LIMIT (raise if merge OOMs)
 
 set -uo pipefail
 IFS=$'\n\t'
@@ -29,8 +34,59 @@ umask 000
 : "${FUZZ_CRASH_FILE:=}"
 : "${FUZZ_REPRODUCE_DIR:=}"
 : "${FUZZ_RSS_LIMIT:=2048}"
+: "${FUZZ_MERGE_JOBS:=1}"
+: "${FUZZ_MERGE_WORKERS:=1}"
+: "${FUZZ_MERGE_RSS_LIMIT:=$FUZZ_RSS_LIMIT}"
 
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
+
+# Run libFuzzer merge; logs to logfile. Sets global _merge_status.
+_run_merge() {
+	local logfile=$1
+	shift
+	: >"$logfile"
+	set +e
+	"$@" >>"$logfile" 2>&1
+	_merge_status=$?
+	set -e
+}
+
+# Replace contents of dest_dir with files from src_dir. Fails if mv loses data.
+_swap_corpus_dir() {
+	local dest_dir=$1
+	local src_dir=$2
+	local label=$3
+
+	if [ ! -d "$src_dir" ]; then
+		log "ERROR: $label: source dir missing: $src_dir"
+		return 1
+	fi
+	local n
+	n=$(find "$src_dir" -type f 2>/dev/null | wc -l | tr -d ' ')
+	if [ "${n:-0}" -eq 0 ]; then
+		log "ERROR: $label: source has no files: $src_dir"
+		return 1
+	fi
+
+	rm -rf "${dest_dir:?}/"*
+	if ! mv "$src_dir"/* "$dest_dir/" 2>/dev/null; then
+		log "ERROR: $label: mv to $dest_dir failed (permissions? read-only volume?)"
+		return 1
+	fi
+	return 0
+}
+
+_restore_corpus_backup() {
+	local dest_dir=$1
+	local backup=$2
+	log "Restoring corpus from backup..."
+	rm -rf "${dest_dir:?}/"*
+	if ! mv "$backup"/* "$dest_dir/" 2>/dev/null; then
+		log "ERROR: restore from backup failed — corpus at $dest_dir may be empty"
+		return 1
+	fi
+	return 0
+}
 
 # ---------------------------------------------------------------------------
 # Resolve binaries
@@ -136,23 +192,36 @@ do_fuzz() {
 	fi
 
 	# Corpus minimization (backup original in case merge fails)
-	local before=$(find "$FUZZ_CORPUS_DIR" -type f 2>/dev/null | wc -l)
+	local before=$(find "$FUZZ_CORPUS_DIR" -type f 2>/dev/null | wc -l | tr -d ' ')
 	log "Minimizing corpus ($before entries)..."
 	local mincorp="$TMPOUT/corpus"
 	local backup="$TMPOUT/corpus-backup"
 	mkdir -p "$mincorp"
-	cp -r "$FUZZ_CORPUS_DIR" "$backup"
-	if "$BINARY" -merge=1 -jobs="$FUZZ_JOBS" -rss_limit_mb="$FUZZ_RSS_LIMIT" \
-		-workers="$FUZZ_WORKERS" "$mincorp" "$FUZZ_CORPUS_DIR" 2>/dev/null \
-		&& [ "$(find "$mincorp" -type f 2>/dev/null | wc -l)" -gt 0 ]; then
-		rm -rf "${FUZZ_CORPUS_DIR:?}/"*
-		mv "$mincorp/"* "$FUZZ_CORPUS_DIR/" 2>/dev/null || true
+	cp -a "$FUZZ_CORPUS_DIR"/. "$backup/"
+
+	log "Merge: jobs=$FUZZ_MERGE_JOBS workers=$FUZZ_MERGE_WORKERS rss_mb=$FUZZ_MERGE_RSS_LIMIT (see merge.log)"
+	_run_merge "$TMPOUT/merge.log" \
+		"$BINARY" -merge=1 \
+		-jobs="$FUZZ_MERGE_JOBS" -workers="$FUZZ_MERGE_WORKERS" \
+		-rss_limit_mb="$FUZZ_MERGE_RSS_LIMIT" \
+		"$mincorp" "$FUZZ_CORPUS_DIR"
+
+	local merged_n
+	merged_n=$(find "$mincorp" -type f 2>/dev/null | wc -l | tr -d ' ')
+
+	if [ "$_merge_status" -eq 0 ] && [ "${merged_n:-0}" -gt 0 ]; then
+		if _swap_corpus_dir "$FUZZ_CORPUS_DIR" "$mincorp" "post-merge"; then
+			:
+		else
+			log "Corpus merge produced files but install to $FUZZ_CORPUS_DIR failed, restoring backup"
+			_restore_corpus_backup "$FUZZ_CORPUS_DIR" "$backup" || true
+		fi
 	else
-		log "Corpus merge failed or produced empty output, restoring backup"
-		rm -rf "${FUZZ_CORPUS_DIR:?}/"*
-		mv "$backup/"* "$FUZZ_CORPUS_DIR/" 2>/dev/null || true
+		log "Corpus merge failed (exit $_merge_status) or empty output ($merged_n files) — see merge.log"
+		_restore_corpus_backup "$FUZZ_CORPUS_DIR" "$backup" || true
 	fi
-	local after=$(find "$FUZZ_CORPUS_DIR" -type f 2>/dev/null | wc -l)
+
+	local after=$(find "$FUZZ_CORPUS_DIR" -type f 2>/dev/null | wc -l | tr -d ' ')
 	log "Corpus minimized: $before -> $after"
 
 	cp "$TMPOUT/"*.log "$FUZZ_OUTPUT_DIR/" 2>/dev/null || true
@@ -185,10 +254,22 @@ do_coverage() {
 	local tmpdir=$(mktemp -d)
 	trap 'rm -rf "$tmpdir"' EXIT
 	local ts=$(date +%Y%m%dT%H%M%S)
+	local cov_mergelog="$tmpdir/coverage-merge.log"
 
 	log "Collecting coverage with $COV_BINARY..."
+	set +e
 	LLVM_PROFILE_FILE="$rawdir/${ts}-%p.profraw" \
-		"$COV_BINARY" -merge=1 -rss_limit_mb="$FUZZ_RSS_LIMIT" "$tmpdir" "$FUZZ_CORPUS_DIR/"
+		"$COV_BINARY" -merge=1 \
+		-jobs="$FUZZ_MERGE_JOBS" -workers="$FUZZ_MERGE_WORKERS" \
+		-rss_limit_mb="$FUZZ_MERGE_RSS_LIMIT" \
+		"$tmpdir" "$FUZZ_CORPUS_DIR/" >>"$cov_mergelog" 2>&1
+	local cov_merge_st=$?
+	set -e
+	cp "$cov_mergelog" "$FUZZ_OUTPUT_DIR/coverage-merge.log" 2>/dev/null || true
+	if [ "$cov_merge_st" -ne 0 ]; then
+		log "Coverage merge step exited $cov_merge_st — see $FUZZ_OUTPUT_DIR/coverage-merge.log"
+		exit 1
+	fi
 
 	log "Merging profile data..."
 	llvm-profdata-18 merge -sparse "$rawdir/"*.profraw -o "$covdir/fuzz.profdata"
@@ -215,26 +296,40 @@ do_minimize() {
 		exit 0
 	fi
 
-	local before=$(find "$FUZZ_CORPUS_DIR" -type f | wc -l)
+	local before=$(find "$FUZZ_CORPUS_DIR" -type f | wc -l | tr -d ' ')
 	log "Minimizing corpus ($before entries)..."
 
-	local mergedir=$(mktemp -d)
-	local backup=$(mktemp -d)
-	cp -r "$FUZZ_CORPUS_DIR/." "$backup/"
+	local tmp_bundle=$(mktemp -d)
+	local mergedir="$tmp_bundle/merge-out"
+	local mergelog="$tmp_bundle/minimize-merge.log"
+	local backup="$tmp_bundle/backup"
+	mkdir -p "$mergedir" "$backup"
+	cp -a "$FUZZ_CORPUS_DIR"/. "$backup/"
 
-	if "$BINARY" -merge=1 -jobs="$FUZZ_JOBS" -rss_limit_mb="$FUZZ_RSS_LIMIT" \
-		-workers="$FUZZ_WORKERS" "$mergedir" "$FUZZ_CORPUS_DIR" \
-		&& [ "$(find "$mergedir" -type f 2>/dev/null | wc -l)" -gt 0 ]; then
-		rm -rf "${FUZZ_CORPUS_DIR:?}/"*
-		mv "$mergedir/"* "$FUZZ_CORPUS_DIR/" 2>/dev/null || true
+	_run_merge "$mergelog" \
+		"$BINARY" -merge=1 \
+		-jobs="$FUZZ_MERGE_JOBS" -workers="$FUZZ_MERGE_WORKERS" \
+		-rss_limit_mb="$FUZZ_MERGE_RSS_LIMIT" \
+		"$mergedir" "$FUZZ_CORPUS_DIR"
+
+	cp "$mergelog" "$FUZZ_OUTPUT_DIR/minimize-merge.log" 2>/dev/null || true
+
+	local merged_n
+	merged_n=$(find "$mergedir" -type f 2>/dev/null | wc -l | tr -d ' ')
+
+	if [ "$_merge_status" -eq 0 ] && [ "${merged_n:-0}" -gt 0 ]; then
+		if ! _swap_corpus_dir "$FUZZ_CORPUS_DIR" "$mergedir" "minimize"; then
+			log "Install failed, restoring backup — see $FUZZ_OUTPUT_DIR/minimize-merge.log"
+			_restore_corpus_backup "$FUZZ_CORPUS_DIR" "$backup" || true
+		fi
 	else
-		log "Corpus merge failed or produced empty output, restoring backup"
-		rm -rf "${FUZZ_CORPUS_DIR:?}/"*
-		mv "$backup/"* "$FUZZ_CORPUS_DIR/" 2>/dev/null || true
+		log "Corpus merge failed (exit $_merge_status) or empty ($merged_n files)"
+		_restore_corpus_backup "$FUZZ_CORPUS_DIR" "$backup" || true
 	fi
-	rm -rf "$mergedir" "$backup"
 
-	local after=$(find "$FUZZ_CORPUS_DIR" -type f | wc -l)
+	rm -rf "$tmp_bundle" 2>/dev/null || true
+
+	local after=$(find "$FUZZ_CORPUS_DIR" -type f 2>/dev/null | wc -l | tr -d ' ')
 	log "Corpus minimized: $before -> $after"
 	exit 0
 }
