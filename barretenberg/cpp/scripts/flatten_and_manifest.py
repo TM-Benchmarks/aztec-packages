@@ -67,8 +67,21 @@ def main():
     targets = []
     total_copied = 0
 
-    # Process schedulable presets: copy binaries + generate manifest entries
-    for path in args.manifests:
+    # The fuzzing-avm preset enables FUZZING_AVM in cmake, which adds the
+    # AVM-specific fuzzers (avm_fuzzer_*, harness_*).  However cmake also
+    # rebuilds every base fuzzer target (stdlib_*, ecc_*, translator_*, etc.)
+    # as a side effect.  Those collateral rebuilds are identical in behaviour
+    # to the base preset and should NOT be scheduled as separate jobs.
+    #
+    # We collect fuzzer names from the first (base) manifest, then for the
+    # AVM preset we only schedule names that are new (the actual AVM fuzzers).
+    # All binaries are still copied to /targets/ — the entrypoint may need them.
+    #
+    # TODO: if cmake learns to build only AVM-specific targets in the
+    # fuzzing-avm preset, this filter can be removed.
+    base_names: set[str] = set()
+
+    for i, path in enumerate(args.manifests):
         data = _load_manifest(path)
         suffix = data.get("suffix", "")
         preset = data.get("preset", "")
@@ -79,7 +92,18 @@ def main():
         total_copied += len(copied)
 
         fuzzers_meta = {fz["name"]: fz["source_path"] for fz in data.get("fuzzers", [])}
+
+        if i == 0:
+            base_names = set(copied)
+
+        # See docstring above — only the AVM preset needs dedup.
+        dedup = preset == "fuzzing-avm" and bool(base_names)
+
+        scheduled = 0
         for name in copied:
+            if dedup and name in base_names:
+                continue
+            scheduled += 1
             source_path = fuzzers_meta.get(name, "")
             modes = ["fuzz", "minimize", "reproduce", "regress"]
             if name in cov_names:
@@ -93,6 +117,8 @@ def main():
                 "modes": modes,
                 "resources": {"cpus": args.cpus, "memory_gb": args.memory_gb},
             })
+        if scheduled < len(copied):
+            print(f"  {preset}: {scheduled} scheduled, {len(copied) - scheduled} skipped (in base preset)")
 
     # Process companion presets: copy binaries only
     for path in args.companions:
