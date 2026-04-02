@@ -1,97 +1,89 @@
 #!/usr/bin/env python3
 """Flatten variant binaries into /targets/ and generate a unified v2 manifest.
 
-Replaces the Dockerfile shell loop and merge_fuzzer_manifests_v2.py with a
-single script that owns all variant knowledge in one place.
+Reads per-preset manifests (produced by generate_fuzzer_manifest.py via CMake)
+to discover binaries, suffixes, and source paths. No variant knowledge is
+hardcoded here — it all comes from the manifests.
 
 Usage (from barretenberg/cpp/ during Docker build):
-    python3 scripts/flatten_and_manifest.py /targets /tmp/fuzzer_manifest.json
+    python3 scripts/flatten_and_manifest.py /targets /tmp/fuzzer_manifest.json \
+        bin-fuzzing/fuzzer_manifest.json \
+        bin-fuzzing-noasm/fuzzer_manifest.json \
+        bin-fuzzing-avm/fuzzer_manifest.json \
+        --copy-only bin-fuzzing-asan/fuzzer_manifest.json \
+        --copy-only build-fuzzing-cov/bin/fuzzer_manifest.json
+
+Positional manifests: binaries are copied AND added to the unified manifest.
+--copy-only manifests: binaries are copied but NOT added (companion builds
+like asan/coverage that the entrypoint discovers by suffix convention).
 """
 
+import argparse
 import json
 import os
 import shutil
 import sys
 
-# (build_dir, suffix, label, schedulable)
-# Schedulable variants become targets in the manifest.
-# Companion variants (asan, cov) are copied to /targets/ but NOT listed —
-# the entrypoint discovers them by suffix convention.
-VARIANTS = [
-    ("bin-fuzzing",           "",       "asm",   True),
-    ("bin-fuzzing-noasm",     "_noasm", "noasm", True),
-    ("bin-fuzzing-asan",      "_asan",  "asan",  False),
-    ("build-fuzzing-cov/bin", "_cov",   "cov",   False),
-    ("bin-fuzzing-avm",       "_avm",   "avm",   True),
-]
+
+def _load_manifest(path: str) -> dict:
+    with open(path) as f:
+        return json.load(f)
 
 
-def _copy_executables(src_dir: str, dest_dir: str, suffix: str) -> list[str]:
-    """Copy executable files from src_dir to dest_dir/<name><suffix>. Returns names copied."""
+def _copy_executables(bin_dir: str, dest_dir: str, suffix: str) -> list[str]:
+    """Copy executable files from bin_dir to dest_dir/<name><suffix>. Returns names."""
     copied = []
-    if not os.path.isdir(src_dir):
+    if not os.path.isdir(bin_dir):
+        print(f"Warning: {bin_dir} not found, skipping", file=sys.stderr)
         return copied
-    for name in sorted(os.listdir(src_dir)):
-        src = os.path.join(src_dir, name)
+    for name in sorted(os.listdir(bin_dir)):
+        src = os.path.join(bin_dir, name)
         if os.path.isfile(src) and os.access(src, os.X_OK):
             shutil.copy2(src, os.path.join(dest_dir, f"{name}{suffix}"))
             copied.append(name)
     return copied
 
 
-def _load_preset_manifest(build_dir: str) -> dict[str, str]:
-    """Read per-preset manifest and return {fuzzer_name: source_path}."""
-    # Per-preset manifests live at <build_dir>/fuzzer_manifest.json (or in bin/)
-    for candidate in [
-        os.path.join(build_dir, "fuzzer_manifest.json"),
-        os.path.join(os.path.dirname(build_dir), "fuzzer_manifest.json"),
-    ]:
-        if os.path.exists(candidate):
-            with open(candidate) as f:
-                data = json.load(f)
-            return {fz["name"]: fz["source_path"] for fz in data.get("fuzzers", [])}
-    return {}
-
-
 def main():
-    if len(sys.argv) < 3:
-        print(f"Usage: {sys.argv[0]} <targets_dir> <manifest_output> [--cpus N] [--memory-gb N]")
-        sys.exit(1)
+    parser = argparse.ArgumentParser(description="Flatten binaries and generate v2 manifest")
+    parser.add_argument("targets_dir", help="Destination for flattened binaries")
+    parser.add_argument("manifest_out", help="Output path for unified v2 manifest")
+    parser.add_argument("manifests", nargs="*", help="Per-preset manifests (schedulable)")
+    parser.add_argument("--copy-only", action="append", default=[], dest="companions",
+                        help="Per-preset manifests for companion builds (copy only, not scheduled)")
+    parser.add_argument("--cpus", type=int, default=4, help="Default CPUs per target")
+    parser.add_argument("--memory-gb", type=int, default=8, help="Default memory GB per target")
+    args = parser.parse_args()
 
-    targets_dir = sys.argv[1]
-    manifest_out = sys.argv[2]
+    os.makedirs(args.targets_dir, exist_ok=True)
 
-    cpus = 4
-    memory_gb = 8
-    for i, arg in enumerate(sys.argv[3:], 3):
-        if arg == "--cpus" and i + 1 < len(sys.argv):
-            cpus = int(sys.argv[i + 1])
-        if arg == "--memory-gb" and i + 1 < len(sys.argv):
-            memory_gb = int(sys.argv[i + 1])
-
-    os.makedirs(targets_dir, exist_ok=True)
-
-    # Coverage names (for adding "coverage" to modes)
-    cov_dir = next((d for d, s, _, _ in VARIANTS if s == "_cov"), None)
-    cov_names = set(_load_preset_manifest(cov_dir).keys()) if cov_dir else set()
+    # Collect coverage fuzzer names (from whichever manifest has preset fuzzing-coverage)
+    cov_names: set[str] = set()
+    for path in args.manifests + args.companions:
+        data = _load_manifest(path)
+        if data.get("preset") == "fuzzing-coverage":
+            cov_names = {fz["name"] for fz in data.get("fuzzers", [])}
 
     targets = []
     total_copied = 0
 
-    for build_dir, suffix, label, schedulable in VARIANTS:
-        copied = _copy_executables(build_dir, targets_dir, suffix)
+    # Process schedulable presets: copy binaries + generate manifest entries
+    for path in args.manifests:
+        data = _load_manifest(path)
+        suffix = data.get("suffix", "")
+        preset = data.get("preset", "")
+        label = preset.removeprefix("fuzzing-") or "asm"
+        bin_dir = os.path.dirname(path)
+
+        copied = _copy_executables(bin_dir, args.targets_dir, suffix)
         total_copied += len(copied)
 
-        if not schedulable:
-            continue
-
-        meta = _load_preset_manifest(build_dir)
+        fuzzers_meta = {fz["name"]: fz["source_path"] for fz in data.get("fuzzers", [])}
         for name in copied:
-            source_path = meta.get(name, "")
+            source_path = fuzzers_meta.get(name, "")
             modes = ["fuzz", "minimize", "reproduce", "regress"]
             if name in cov_names:
                 modes.append("coverage")
-
             targets.append({
                 "name": f"{name}{suffix}",
                 "display_name": f"{name} ({label})",
@@ -99,16 +91,24 @@ def main():
                 "fuzzer_engine": "libfuzzer",
                 "source_path": f"barretenberg/cpp/src/barretenberg/{source_path}" if source_path else "",
                 "modes": modes,
-                "resources": {"cpus": cpus, "memory_gb": memory_gb},
+                "resources": {"cpus": args.cpus, "memory_gb": args.memory_gb},
             })
 
+    # Process companion presets: copy binaries only
+    for path in args.companions:
+        data = _load_manifest(path)
+        suffix = data.get("suffix", "")
+        bin_dir = os.path.dirname(path)
+        copied = _copy_executables(bin_dir, args.targets_dir, suffix)
+        total_copied += len(copied)
+
     manifest = {"schema": "2", "targets": targets}
-    os.makedirs(os.path.dirname(manifest_out) or ".", exist_ok=True)
-    with open(manifest_out, "w") as f:
+    os.makedirs(os.path.dirname(args.manifest_out) or ".", exist_ok=True)
+    with open(args.manifest_out, "w") as f:
         json.dump(manifest, f, indent=2)
 
-    print(f"Copied {total_copied} binaries to {targets_dir}, "
-          f"wrote {len(targets)} targets to {manifest_out}")
+    print(f"Copied {total_copied} binaries to {args.targets_dir}, "
+          f"wrote {len(targets)} targets to {args.manifest_out}")
 
 
 if __name__ == "__main__":
