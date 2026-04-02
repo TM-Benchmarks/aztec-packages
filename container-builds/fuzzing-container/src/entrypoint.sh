@@ -114,6 +114,10 @@ COV_BINARY="/targets/${BASE_NAME}_cov"
 
 mkdir -p "$FUZZ_CORPUS_DIR" "$FUZZ_CRASH_DIR" "$FUZZ_OUTPUT_DIR" "$FUZZ_OUTPUT_DIR/coverage"
 
+# All writes go to FUZZ_OUTPUT_DIR — libFuzzer -jobs=N creates fuzz-*.log in CWD,
+# and the rootfs is read-only in production (ContFuzzer platform).
+cd "$FUZZ_OUTPUT_DIR"
+
 # ---------------------------------------------------------------------------
 # Regression — run existing crash inputs before fuzzing
 # ---------------------------------------------------------------------------
@@ -225,7 +229,7 @@ do_fuzz() {
 	log "Corpus minimized: $before -> $after"
 
 	cp "$TMPOUT/"*.log "$FUZZ_OUTPUT_DIR/" 2>/dev/null || true
-	cp fuzz-*.log "$FUZZ_OUTPUT_DIR/" 2>/dev/null || true
+	# fuzz-*.log already in $FUZZ_OUTPUT_DIR (CWD)
 
 	# Translate libfuzzer exit codes to platform convention
 	case $exit_code in
