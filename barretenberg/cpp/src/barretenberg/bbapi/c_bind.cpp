@@ -18,6 +18,10 @@ BBApiRequest global_request;
 /**
  * @brief Main API function that processes commands and returns responses
  *
+ * In native builds, exceptions are caught and converted to ErrorResponse.
+ * In WASM builds (BB_NO_EXCEPTIONS), throw_or_abort_impl is provided by JS
+ * and throws a catchable JS Error, so no C++ recovery boundary is needed.
+ *
  * @param command The command to execute
  * @return CommandResponse The response from executing the command
  */
@@ -25,13 +29,12 @@ CommandResponse bbapi(Command&& command)
 {
 #ifndef BB_NO_EXCEPTIONS
     try {
-#endif
-        // Execute the command using the global request and return the response
         return execute(global_request, std::move(command));
-#ifndef BB_NO_EXCEPTIONS
     } catch (const std::exception& e) {
         return ErrorResponse{ .message = e.what() };
     }
+#else
+    return execute(global_request, std::move(command));
 #endif
 }
 
