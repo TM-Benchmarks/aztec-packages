@@ -323,8 +323,7 @@ export class ProvingBroker implements ProvingJobProducer, ProvingJobConsumer, Pr
       this.jobsCache.delete(id);
       const deferred = this.promises.get(id);
       if (deferred) {
-        deferred.promise.catch(() => {}); // prevent unhandled rejection when no consumer is awaiting
-        deferred.reject(new Error('Proving job cleaned up'));
+        deferred.resolve({ status: 'rejected', reason: 'Proving job cleaned up' });
       }
       this.promises.delete(id);
       this.resultsCache.delete(id);
