@@ -1,5 +1,5 @@
 A state-machine fuzzer for Aztec contract interactions. It talks to a running
-sandbox via a persistent Node.js HTTP bridge (`bridge.mjs`), compares the
+sandbox via a persistent Node.js HTTP bridge (`wallet-bridge.mjs`), compares the
 sandbox's behavior to an in-memory model, and asserts on any divergence.
 
 Two machines are available:
