@@ -21,6 +21,8 @@ pub struct SideEffectMachine<'a> {
     /// Required for `new_system()` (deploy + import). `None` is fine for
     /// model-only tests that never call `new_system`.
     pub bridge: Option<&'a Bridge>,
+    /// Directory containing compiled contract JSON artifacts (resolved to
+    /// an absolute path in `SideEffectSystem::new`).
     pub artifacts_dir: String,
 }
 
