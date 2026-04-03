@@ -1,42 +1,33 @@
 #!/usr/bin/env bash
 # ContFuzzer v2 entrypoint for Barretenberg fuzzing container.
-#
-# Platform sets:
-#   FUZZ_MODE       fuzz | coverage | minimize | reproduce | regress
-#   FUZZ_TARGET     target name (maps to /targets/<name>)
-#   FUZZ_CORPUS_DIR /corpus
-#   FUZZ_CRASH_DIR  /crashes
-#   FUZZ_OUTPUT_DIR /output
-#   FUZZ_TIMEOUT    wall-clock seconds (0 = unlimited)
-#   FUZZ_JOBS       parallelism hint (total libfuzzer processes)
-#   FUZZ_WORKERS    concurrent workers (defaults to FUZZ_JOBS)
-#   FUZZ_VERBOSITY  libfuzzer verbosity level (default 0 = quiet)
-#   FUZZ_CRASH_FILE specific crash file to reproduce (reproduce mode only)
-#
-# Merge phase (fuzz + minimize): parallel merge is flaky; defaults are single-threaded.
-#   FUZZ_MERGE_JOBS       default 1
-#   FUZZ_MERGE_WORKERS    default 1
-#   FUZZ_MERGE_RSS_LIMIT  default FUZZ_RSS_LIMIT (raise if merge OOMs)
 
 set -uo pipefail
 IFS=$'\n\t'
 umask 000
 
-: "${FUZZ_MODE:=fuzz}"
-: "${FUZZ_TARGET:=}"
-: "${FUZZ_CORPUS_DIR:=/corpus}"
-: "${FUZZ_CRASH_DIR:=/crashes}"
-: "${FUZZ_OUTPUT_DIR:=/output}"
-: "${FUZZ_TIMEOUT:=0}"
-: "${FUZZ_JOBS:=4}"
-: "${FUZZ_WORKERS:=$FUZZ_JOBS}"
-: "${FUZZ_VERBOSITY:=0}"
-: "${FUZZ_CRASH_FILE:=}"
-: "${FUZZ_REPRODUCE_DIR:=}"
-: "${FUZZ_RSS_LIMIT:=2048}"
-: "${FUZZ_MERGE_JOBS:=1}"
-: "${FUZZ_MERGE_WORKERS:=1}"
-: "${FUZZ_MERGE_RSS_LIMIT:=$FUZZ_RSS_LIMIT}"
+# ---------------------------------------------------------------------------
+# Platform contract — these variables are set by the ContFuzzer platform.
+# Do not change defaults without updating api/jobs/config_builder.py.
+# ---------------------------------------------------------------------------
+: "${FUZZ_MODE:=fuzz}"             # fuzz | coverage | minimize | reproduce | regress
+: "${FUZZ_TARGET:=}"               # target binary name (maps to /targets/<name>)
+: "${FUZZ_CORPUS_DIR:=/corpus}"    # mounted corpus directory
+: "${FUZZ_CRASH_DIR:=/crashes}"    # mounted crash directory
+: "${FUZZ_OUTPUT_DIR:=/output}"    # mounted output directory (logs, reports, artifacts)
+: "${FUZZ_TIMEOUT:=0}"            # wall-clock seconds (0 = unlimited)
+: "${FUZZ_JOBS:=4}"               # parallelism hint (total libfuzzer processes)
+: "${FUZZ_REPRODUCE_DIR:=}"       # input dir for batch reproduce mode
+: "${FUZZ_CRASH_FILE:=}"          # specific crash file for single-file reproduce
+
+# ---------------------------------------------------------------------------
+# Container-internal — tuning knobs for libFuzzer, not set by the platform.
+# ---------------------------------------------------------------------------
+: "${FUZZ_WORKERS:=$FUZZ_JOBS}"           # libFuzzer -workers (defaults to JOBS)
+: "${FUZZ_VERBOSITY:=0}"                  # libFuzzer verbosity (0 = quiet)
+: "${FUZZ_RSS_LIMIT:=2048}"               # RSS limit in MB per process
+: "${FUZZ_MERGE_JOBS:=1}"                 # merge phase parallelism (keep low, flaky)
+: "${FUZZ_MERGE_WORKERS:=1}"              # merge phase workers
+: "${FUZZ_MERGE_RSS_LIMIT:=$FUZZ_RSS_LIMIT}"  # merge RSS limit (raise if merge OOMs)
 
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
 
