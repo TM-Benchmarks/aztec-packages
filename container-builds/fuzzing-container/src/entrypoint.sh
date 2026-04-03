@@ -287,23 +287,10 @@ do_coverage() {
 		--show-branches=percent \
 		--show-directory-coverage
 
-	log "Exporting coverage summary JSON..."
+	log "Exporting coverage JSON summary..."
 	llvm-cov-18 export "$COV_BINARY" \
 		-instr-profile="$covdir/fuzz.profdata" \
-		-summary-only > "$covdir/summary-export.json"
-
-	python3 -c "
-import json
-data = json.load(open('$covdir/summary-export.json'))
-totals = data['data'][0]['totals']
-json.dump({
-    'covered_lines':     totals['lines']['covered'],
-    'total_lines':       totals['lines']['count'],
-    'covered_functions': totals['functions']['covered'],
-    'total_functions':   totals['functions']['count'],
-}, open('$covdir/coverage.json', 'w'), indent=2)
-print(json.dumps({'covered_lines': totals['lines']['covered'], 'total_lines': totals['lines']['count'], 'covered_functions': totals['functions']['covered'], 'total_functions': totals['functions']['count']}))
-" || log "WARNING: failed to produce coverage.json"
+		-summary-only > "$covdir/coverage.json"
 
 	log "Exporting LCOV..."
 	llvm-cov-18 export "$COV_BINARY" \
