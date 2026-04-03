@@ -18,13 +18,14 @@ umask 000
 : "${FUZZ_JOBS:=4}"               # parallelism hint (total libfuzzer processes)
 : "${FUZZ_REPRODUCE_DIR:=}"       # input dir for batch reproduce mode
 : "${FUZZ_CRASH_FILE:=}"          # specific crash file for single-file reproduce
+# : "${FUZZ_MEMORY:=2g}"          # total memory budget — available but unused here
 
 # ---------------------------------------------------------------------------
 # Container-internal — tuning knobs for libFuzzer, not set by the platform.
 # ---------------------------------------------------------------------------
 : "${FUZZ_WORKERS:=$FUZZ_JOBS}"           # libFuzzer -workers (defaults to JOBS)
 : "${FUZZ_VERBOSITY:=0}"                  # libFuzzer verbosity (0 = quiet)
-: "${FUZZ_RSS_LIMIT:=2048}"               # RSS limit in MB per process
+: "${FUZZ_RSS_LIMIT:=2048}"               # per-process RSS limit in MB
 : "${FUZZ_MERGE_JOBS:=1}"                 # merge phase parallelism (keep low, flaky)
 : "${FUZZ_MERGE_WORKERS:=1}"              # merge phase workers
 : "${FUZZ_MERGE_RSS_LIMIT:=$FUZZ_RSS_LIMIT}"  # merge RSS limit (raise if merge OOMs)
