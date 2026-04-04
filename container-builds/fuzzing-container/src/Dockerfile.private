@@ -110,6 +110,7 @@ COPY --from=builder /home/fuzzer/aztec-packages/barretenberg/cpp/build-fuzzing-c
 
 # Copy CRS
 COPY --from=builder /root/.bb-crs /root/.bb-crs
+ENV CRS_PATH=/root/.bb-crs
 
 # Copy flattened target binaries
 COPY --from=builder /targets/ /targets/
