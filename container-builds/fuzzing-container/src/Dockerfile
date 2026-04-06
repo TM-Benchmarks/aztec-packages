@@ -104,10 +104,15 @@ WORKDIR /home/fuzzer/aztec-packages/barretenberg/cpp
 # Copy full cov-build to keep LLVM links and external dependencies for coverage report
 COPY --from=builder /home/fuzzer/aztec-packages/barretenberg/cpp/build-fuzzing-cov/ ./build-fuzzing-cov/
 
-# Copy CRS to a world-readable location so non-root containers can access it
-COPY --from=builder /root/.bb-crs /opt/bb-crs
-RUN chmod -R 755 /opt/bb-crs
-ENV CRS_PATH=/opt/bb-crs
+# Copy CRS into the source tree so one chmod covers everything
+COPY --from=builder /root/.bb-crs /home/fuzzer/aztec-packages/.bb-crs
+ENV CRS_PATH=/home/fuzzer/aztec-packages/.bb-crs
+
+# The container runs as a non-root UID (65534/nobody) on the fuzzing platform.
+# Source files, build artifacts, and CRS must be world-readable so llvm-cov
+# can read them when generating HTML coverage reports.  Without this, llvm-cov
+# emits "Permission denied" for every source file and produces empty reports.
+RUN chmod -R a+rX /home/fuzzer/aztec-packages/
 
 # Copy flattened target binaries
 COPY --from=builder /targets/ /targets/
