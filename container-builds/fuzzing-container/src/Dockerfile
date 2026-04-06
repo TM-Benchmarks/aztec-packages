@@ -104,9 +104,10 @@ WORKDIR /home/fuzzer/aztec-packages/barretenberg/cpp
 # Copy full cov-build to keep LLVM links and external dependencies for coverage report
 COPY --from=builder /home/fuzzer/aztec-packages/barretenberg/cpp/build-fuzzing-cov/ ./build-fuzzing-cov/
 
-# Copy CRS
-COPY --from=builder /root/.bb-crs /root/.bb-crs
-ENV CRS_PATH=/root/.bb-crs
+# Copy CRS to a world-readable location so non-root containers can access it
+COPY --from=builder /root/.bb-crs /opt/bb-crs
+RUN chmod -R 755 /opt/bb-crs
+ENV CRS_PATH=/opt/bb-crs
 
 # Copy flattened target binaries
 COPY --from=builder /targets/ /targets/
